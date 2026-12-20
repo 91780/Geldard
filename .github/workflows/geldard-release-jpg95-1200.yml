@@ -26,10 +26,9 @@ jobs:
           tag="$(gh release view --json tagName --jq .tagName)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Using release: $tag"
-          mkdir -p release-input
-          gh release download "$tag" --pattern "Geldard-original.zip" --pattern "Geldard-manifest.json" --dir release-input
-          test -s release-input/Geldard-original.zip
-          test -s release-input/Geldard-manifest.json
+          gh release download "$tag" --pattern "Geldard-original.zip" --pattern "Geldard-manifest.json" --dir .
+          test -s Geldard-original.zip
+          test -s Geldard-manifest.json
         id: release
 
       - name: Set up Python
