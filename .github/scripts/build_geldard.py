@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 import time
 import zipfile
@@ -24,7 +26,7 @@ DIST = Path("dist")
 
 session = requests.Session()
 session.headers.update({
-    "User-Agent": "91780-tt-Geldard-Archive/1.1 (GitHub Actions; Wikimedia Commons category downloader)"
+    "User-Agent": "91780-tt-Geldard-Archive/1.2 (https://github.com/91780/tt; contact: https://github.com/91780/tt/issues) requests"
 })
 
 MAJOR_NAMES = {
@@ -82,16 +84,23 @@ def request_with_retry(url, *, params=None, timeout=(15, 90), attempts=5):
             if response.status_code == 429 or response.status_code in (500, 502, 503, 504):
                 retry_after = response.headers.get("Retry-After")
                 try:
-                    delay = float(retry_after) if retry_after else min(30, 2 ** attempt)
-                except ValueError:
-                    delay = min(30, 2 ** attempt)
+                    if retry_after:
+                        try:
+                            delay = float(retry_after)
+                        except ValueError:
+                            retry_at = parsedate_to_datetime(retry_after)
+                            if retry_at.tzinfo is None:
+                                retry_at = retry_at.replace(tzinfo=timezone.utc)
+                            delay = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                    else:
+                        delay = min(60, 5 * (2 ** attempt))
+                except (TypeError, ValueError, OverflowError):
+                    delay = min(60, 5 * (2 ** attempt))
                 response.close()
                 if attempt == attempts - 1:
-                    raise RuntimeError(f"HTTP {response.status_code} after {attempts} attempts: {url}")
-                if delay > 45:
-                    raise RuntimeError(f"Retry-After={delay}s exceeds 45s safety limit: {url}")
-                log(f"  transient HTTP {response.status_code}; retry {attempt + 1}/{attempts} in {delay:.1f}s")
-                time.sleep(max(delay, 2.0))
+                    raise RuntimeError(f"HTTP {response.status_code} after {attempts} attempts; server requested Retry-After={delay:.0f}s: {url}")
+                log(f"  transient HTTP {response.status_code}; honoring Retry-After/backoff and retrying {attempt + 1}/{attempts} in {delay:.1f}s")
+                time.sleep(max(delay, 5.0))
                 continue
             response.raise_for_status()
             return response
@@ -334,8 +343,8 @@ def main():
         jpg_path = JPEGS / jpg_name
         log(f"    DONE {filename} -> {jpg_name} | {jpg_path.stat().st_size:,} bytes | {time.monotonic() - file_started:.1f}s")
         if index < len(files):
-            log("    throttle: 2 seconds")
-            time.sleep(2.0)
+            log("    polite sequential-download pause: 10 seconds")
+            time.sleep(10.0)
 
     if len(arcana_names) != EXPECTED_COUNT:
         raise RuntimeError(f"Arcana filename mapping produced {len(arcana_names)} unique cards, expected {EXPECTED_COUNT}")
