@@ -241,7 +241,7 @@ def download_image(url, destination):
         for method_index, candidate in enumerate(candidates, 1):
             try:
                 log(f"    download method {method_index}/{len(candidates)}: {urlsplit(candidate).netloc}{urlsplit(candidate).path[-70:]}")
-                response = request_with_retry(candidate, timeout=(15, 90), attempts=4)
+                response = request_with_retry(candidate, timeout=(15, 90), attempts=2)
                 with temp_path.open("wb") as output:
                     for chunk in response.iter_content(chunk_size=256 * 1024):
                         if chunk:
@@ -257,6 +257,10 @@ def download_image(url, destination):
                 last_error = error
                 temp_path.unlink(missing_ok=True)
                 log(f"    method {method_index} failed: {type(error).__name__}: {error}")
+                # A 429 is an egress/client rate limit, not a bad URL. Trying another
+                # Commons redirect immediately would hit the same limit again.
+                if "HTTP 429" in str(error) or "Retry-After=" in str(error):
+                    raise RuntimeError(f"Commons rate limit reached; stopping without hammering alternate URLs: {error}") from error
         raise RuntimeError(f"All download methods failed for {destination.name}: {last_error}")
     finally:
         temp_path.unlink(missing_ok=True)
