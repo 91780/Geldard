@@ -332,8 +332,6 @@ def main():
         })
         jpg_path = JPEGS / jpg_name
         log(f"    DONE {filename} -> {jpg_name} | {jpg_path.stat().st_size:,} bytes | {time.monotonic() - file_started:.1f}s")
-        if index < len(files):
-
     if len(arcana_names) != EXPECTED_COUNT:
         raise RuntimeError(f"Arcana filename mapping produced {len(arcana_names)} unique cards, expected {EXPECTED_COUNT}")
 
