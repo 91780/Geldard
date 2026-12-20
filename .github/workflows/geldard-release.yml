@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -25,10 +27,21 @@ jobs:
           cache: pip
 
       - name: Install image processing dependency
-        run: python -m pip install --disable-pip-version-check Pillow requests
+        run: |
+          echo "::group::Install Python dependencies"
+          python -u -m pip install --disable-pip-version-check Pillow requests
+          python -u -c "import requests, PIL; print('requests', requests.__version__, '| Pillow', PIL.__version__, flush=True)"
+          echo "::endgroup::"
 
       - name: Download originals and create Arcana-named JPEG95 archives
-        run: python .github/scripts/build_geldard.py
+        timeout-minutes: 25
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          echo "::group::Geldard archive build"
+          python -u -X faulthandler .github/scripts/build_geldard.py
+          echo "::endgroup::"
 
       - name: Generate release tag
         id: release
