@@ -13,7 +13,7 @@ concurrency:
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -27,7 +27,7 @@ jobs:
       - name: Install image processing dependency
         run: python -m pip install --disable-pip-version-check Pillow requests
 
-      - name: Download originals and create JPEG95 archives
+      - name: Download originals and create Arcana-named JPEG95 archives
         run: python .github/scripts/build_geldard.py
 
       - name: Generate release tag
@@ -48,13 +48,13 @@ jobs:
           body: |
             Automated archive of the Wikimedia Commons **Rider-Waite-Smith tarot deck (Geldard)** category.
 
-            - `Geldard-original.zip`: original downloaded image files, without image recompression.
-            - `Geldard-jpg95.zip`: JPEG conversions at quality 95, 4:4:4 chroma sampling.
-            - `Geldard-manifest.json`: per-file Commons source URLs and license/attribution metadata.
+            - `Geldard-original.zip`: original downloaded image files, without image recompression or renaming.
+            - `Geldard-jpg95.zip`: JPEG quality 95, 4:4:4 chroma sampling; filenames follow Arcana's card image naming convention (for example, `major_00_fool.jpg`, `cups_01_ace.jpg`, `cups_02.jpg`). The ZIP can be imported into Arcana as a custom deck.
+            - `Geldard-manifest.json`: per-file Commons source URLs, license/attribution metadata, and original-to-Arcana filename mapping.
 
             Source: https://commons.wikimedia.org/wiki/Category:Rider-Waite-Smith_tarot_deck_(Geldard)
 
-            The workflow verifies that the category contains exactly 78 image files before publishing. Please consult each Commons file page and its license metadata for reuse conditions.
+            The workflow retries Wikimedia rate limits and transient errors, verifies all 78 images, and refuses to publish if any card cannot be mapped uniquely. Please consult each Commons file page and its license metadata for reuse conditions.
           files: |
             dist/Geldard-original.zip
             dist/Geldard-jpg95.zip
