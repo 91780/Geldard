@@ -45,7 +45,8 @@ jobs:
           python - <<'PY'
           from pathlib import Path
           from PIL import Image
-          import os\n          root = Path(os.environ["RUNNER_TEMP"]) / "geldard-jpg95"
+          import os
+          root = Path(os.environ["RUNNER_TEMP"]) / "geldard-jpg95"
           files = sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg"})
           if len(files) != 78:
               raise SystemExit(f"Expected 78 JPEG files, found {len(files)}")
