@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
+from html.parser import HTMLParser
 import time
 import zipfile
 from pathlib import Path
-from urllib.parse import unquote, urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.parse import unquote, quote, urlsplit, urlunsplit, parse_qsl, urlencode
 
 import requests
 from PIL import Image, ImageOps
@@ -66,8 +68,12 @@ RANKS = {
 }
 
 
-def request_with_retry(url, *, params=None, timeout=120, attempts=10):
-    """Retry Wikimedia/API throttling and transient server/network failures."""
+def log(message):
+    print(message, flush=True)
+
+
+def request_with_retry(url, *, params=None, timeout=(15, 90), attempts=5):
+    """Bounded retries for transient HTTP/network failures; never silently wait forever."""
     last_error = None
     for attempt in range(attempts):
         try:
@@ -75,15 +81,16 @@ def request_with_retry(url, *, params=None, timeout=120, attempts=10):
             if response.status_code == 429 or response.status_code in (500, 502, 503, 504):
                 retry_after = response.headers.get("Retry-After")
                 try:
-                    delay = float(retry_after) if retry_after else min(120, 2 ** attempt)
+                    delay = float(retry_after) if retry_after else min(30, 2 ** attempt)
                 except ValueError:
-                    delay = min(120, 2 ** attempt)
+                    delay = min(30, 2 ** attempt)
                 response.close()
                 if attempt == attempts - 1:
-                    response.raise_for_status()
-                delay = max(delay, 2.0)
-                print(f"HTTP {response.status_code}; retrying in {delay:.1f}s ({attempt + 1}/{attempts})")
-                time.sleep(delay)
+                    raise RuntimeError(f"HTTP {response.status_code} after {attempts} attempts: {url}")
+                if delay > 45:
+                    raise RuntimeError(f"Retry-After={delay}s exceeds 45s safety limit: {url}")
+                log(f"  transient HTTP {response.status_code}; retry {attempt + 1}/{attempts} in {delay:.1f}s")
+                time.sleep(max(delay, 2.0))
                 continue
             response.raise_for_status()
             return response
@@ -91,8 +98,8 @@ def request_with_retry(url, *, params=None, timeout=120, attempts=10):
             last_error = error
             if attempt == attempts - 1:
                 raise
-            delay = min(120, 2 ** attempt)
-            print(f"Network error: {error}; retrying in {delay}s ({attempt + 1}/{attempts})")
+            delay = min(30, 2 ** attempt)
+            log(f"  network error ({type(error).__name__}); retry {attempt + 1}/{attempts} in {delay}s")
             time.sleep(delay)
     if last_error:
         raise last_error
@@ -105,47 +112,78 @@ def clean_download_url(url):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
+class CategoryHTMLParser(HTMLParser):
+    """Independent HTML fallback for discovering File: links on the Commons category page."""
+    def __init__(self):
+        super().__init__()
+        self.titles = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a":
+            return
+        href = dict(attrs).get("href", "")
+        match = re.match(r"^/wiki/(File:.+)$", href)
+        if match:
+            self.titles.add(unquote(match.group(1).replace("_", " ")))
+
+
+def get_category_files_from_html():
+    page_url = "https://commons.wikimedia.org/wiki/" + quote(CATEGORY.replace(" ", "_"), safe=":")
+    log("  fallback source: Commons category HTML page")
+    response = request_with_retry(page_url, timeout=(15, 60), attempts=3)
+    parser = CategoryHTMLParser()
+    parser.feed(response.text)
+    response.close()
+    titles = sorted(parser.titles, key=str.casefold)
+    if len(titles) != EXPECTED_COUNT:
+        raise RuntimeError(f"HTML fallback found {len(titles)} File: links; expected {EXPECTED_COUNT}")
+    return [{
+        "title": title,
+        "url": "https://commons.wikimedia.org/wiki/Special:Redirect/file/" + quote(title.split(":", 1)[1].replace(" ", "_")),
+        "mime": "image/unknown",
+        "metadata": {},
+    } for title in titles]
+
+
 def get_category_files():
     params = {
-        "action": "query",
-        "generator": "categorymembers",
-        "gcmtitle": CATEGORY,
-        "gcmtype": "file",
-        "gcmlimit": "max",
-        "prop": "imageinfo",
-        "iiprop": "url|mime|extmetadata",
-        "format": "json",
+        "action": "query", "generator": "categorymembers",
+        "gcmtitle": CATEGORY, "gcmtype": "file", "gcmlimit": "max",
+        "prop": "imageinfo", "iiprop": "url|mime|extmetadata", "format": "json",
     }
     files = []
-    while True:
-        response = request_with_retry(API, params=params, timeout=60)
-        payload = response.json()
-        response.close()
-        for page in payload.get("query", {}).get("pages", {}).values():
-            infos = page.get("imageinfo") or []
-            if not infos:
-                continue
-            info = infos[0]
-            if not info.get("mime", "").startswith("image/"):
-                continue
-            files.append({
-                "title": page["title"],
-                "url": clean_download_url(info["url"]),
-                "mime": info.get("mime", ""),
-                "metadata": info.get("extmetadata", {}),
-            })
-        continuation = payload.get("continue")
-        if not continuation:
-            break
-        params.update(continuation)
-
-    files.sort(key=lambda item: item["title"].casefold())
-    if len(files) != EXPECTED_COUNT:
-        raise RuntimeError(
-            f"Expected exactly {EXPECTED_COUNT} image files in {CATEGORY}, found {len(files)}. "
-            "Refusing to publish an incomplete or unexpectedly changed set."
-        )
-    return files
+    try:
+        log("[1/6] Discovering category files via MediaWiki API...")
+        while True:
+            response = request_with_retry(API, params=params, timeout=(15, 60), attempts=5)
+            payload = response.json()
+            response.close()
+            for page in payload.get("query", {}).get("pages", {}).values():
+                infos = page.get("imageinfo") or []
+                if not infos:
+                    continue
+                info = infos[0]
+                if not info.get("mime", "").startswith("image/"):
+                    continue
+                files.append({
+                    "title": page["title"], "url": clean_download_url(info["url"]),
+                    "mime": info.get("mime", ""), "metadata": info.get("extmetadata", {}),
+                })
+            continuation = payload.get("continue")
+            if not continuation:
+                break
+            params.update(continuation)
+        files.sort(key=lambda item: item["title"].casefold())
+        if len(files) != EXPECTED_COUNT:
+            raise RuntimeError(f"API returned {len(files)} image files; expected {EXPECTED_COUNT}")
+        log(f"  API discovery succeeded: {len(files)} image files")
+        return files
+    except Exception as api_error:
+        log(f"  API discovery failed: {type(api_error).__name__}: {api_error}")
+        log("  Switching to independent HTML category-page discovery...")
+        files = get_category_files_from_html()
+        log(f"  HTML discovery succeeded: {len(files)} image files (license metadata unavailable in fallback mode)")
+        return files
 
 
 def meta_value(metadata, key):
@@ -185,50 +223,79 @@ def arcana_stem(filename):
 def download_image(url, destination):
     temp_path = destination.with_suffix(destination.suffix + ".part")
     try:
-        # One-at-a-time requests plus a pause below avoid hammering upload.wikimedia.org.
-        response = request_with_retry(url, timeout=180)
-        with temp_path.open("wb") as output:
-            for chunk in response.iter_content(chunk_size=1024 * 256):
-                if chunk:
-                    output.write(chunk)
-        response.close()
-        if not temp_path.is_file() or temp_path.stat().st_size == 0:
-            raise RuntimeError(f"Empty download: {url}")
-        with Image.open(temp_path) as check:
-            check.verify()
-        temp_path.replace(destination)
+        candidates = [url]
+        if "/Special:Redirect/file/" not in url:
+            title = destination.name
+            candidates.append("https://commons.wikimedia.org/wiki/Special:Redirect/file/" + quote(title))
+        last_error = None
+        for method_index, candidate in enumerate(candidates, 1):
+            try:
+                log(f"    download method {method_index}/{len(candidates)}: {urlsplit(candidate).netloc}{urlsplit(candidate).path[-70:]}")
+                response = request_with_retry(candidate, timeout=(15, 90), attempts=4)
+                with temp_path.open("wb") as output:
+                    for chunk in response.iter_content(chunk_size=256 * 1024):
+                        if chunk:
+                            output.write(chunk)
+                response.close()
+                if not temp_path.is_file() or temp_path.stat().st_size == 0:
+                    raise RuntimeError(f"Empty download: {candidate}")
+                with Image.open(temp_path) as check:
+                    check.verify()
+                temp_path.replace(destination)
+                return
+            except Exception as error:
+                last_error = error
+                temp_path.unlink(missing_ok=True)
+                log(f"    method {method_index} failed: {type(error).__name__}: {error}")
+        raise RuntimeError(f"All download methods failed for {destination.name}: {last_error}")
     finally:
         temp_path.unlink(missing_ok=True)
 
 
 def main():
+    started = time.monotonic()
+    log("=== Geldard archive build started ===")
+    log("[0/6] Cleaning old work/dist directories...")
     # A clean build prevents stale files from a previous/retried run entering the ZIPs.
     for folder in (ROOT, DIST):
         shutil.rmtree(folder, ignore_errors=True)
     for folder in (ORIGINALS, JPEGS, DIST):
         folder.mkdir(parents=True, exist_ok=True)
 
+    log("[1/6] Preparing output directories complete.")
     files = get_category_files()
+    log("[2/6] Preflighting all 78 filenames and Arcana mappings before downloading...")
     records = []
     original_names = set()
     arcana_names = set()
 
-    for index, item in enumerate(files, 1):
+    planned = []
+    for item in files:
         filename = source_filename(item["title"])
+        stem = arcana_stem(filename)
+        planned.append((item, filename, stem))
+    stems = [stem.casefold() for _, _, stem in planned]
+    if len(set(stems)) != EXPECTED_COUNT:
+        raise RuntimeError("Preflight failed: duplicate Arcana filename mapping")
+    log(f"  preflight passed: {len(planned)} unique card filenames")
+    log("[3/6] Downloading originals and converting JPEG95...")
+    for index, (item, filename, stem) in enumerate(planned, 1):
+        log(f"  [{index:02d}/{len(files)}] START {item['title']}")
         original_key = filename.casefold()
         if original_key in original_names:
             raise RuntimeError(f"Duplicate original filename: {filename}")
         original_names.add(original_key)
 
-        stem = arcana_stem(filename)
         jpg_name = stem + ".jpg"
         if stem.casefold() in arcana_names:
             raise RuntimeError(f"Two Commons files map to the same Arcana card filename: {jpg_name}")
         arcana_names.add(stem.casefold())
 
         original_path = ORIGINALS / filename
+        file_started = time.monotonic()
         download_image(item["url"], original_path)
-
+        log(f"    verified original: {original_path.stat().st_size:,} bytes ({time.monotonic() - file_started:.1f}s)")
+        log("    converting to JPEG quality=95, subsampling=0...")
         # Convert from the downloaded original exactly once; keep original bytes untouched.
         with Image.open(original_path) as source:
             source.load()
@@ -263,12 +330,16 @@ def main():
             "original_filename": filename,
             "arcana_filename": jpg_name,
         })
-        print(f"[{index}/{len(files)}] {filename} -> {jpg_name}")
-        time.sleep(2.0)
+        jpg_path = JPEGS / jpg_name
+        log(f"    DONE {filename} -> {jpg_name} | {jpg_path.stat().st_size:,} bytes | {time.monotonic() - file_started:.1f}s")
+        if index < len(files):
+            log("    throttle: 2 seconds")
+            time.sleep(2.0)
 
     if len(arcana_names) != EXPECTED_COUNT:
         raise RuntimeError(f"Arcana filename mapping produced {len(arcana_names)} unique cards, expected {EXPECTED_COUNT}")
 
+    log("[4/6] Writing manifest and attribution metadata...")
     manifest = {
         "source_category": "https://commons.wikimedia.org/wiki/" + CATEGORY.replace(" ", "_"),
         "image_count": len(records),
@@ -309,15 +380,19 @@ def main():
                     zf.write(path, arcname=path.name)
             zf.writestr("ATTRIBUTION.txt", attribution)
 
+    log("[5/6] Building ZIP archives...")
     make_zip(ORIGINALS, DIST / "Geldard-original.zip")
+    log(f"  original ZIP: {(DIST / 'Geldard-original.zip').stat().st_size:,} bytes")
     make_zip(JPEGS, DIST / "Geldard-jpg95.zip")
+    log(f"  JPEG95 ZIP: {(DIST / 'Geldard-jpg95.zip').stat().st_size:,} bytes")
 
     original_count = sum(1 for path in ORIGINALS.iterdir() if path.is_file())
     jpeg_count = sum(1 for path in JPEGS.iterdir() if path.is_file())
     if original_count != EXPECTED_COUNT or jpeg_count != EXPECTED_COUNT:
         raise RuntimeError(f"Archive count check failed: original={original_count}, jpg95={jpeg_count}")
 
-    print(f"Completed: {original_count} original files and {jpeg_count} Arcana-named JPEG95 files.")
+    log("[6/6] Final validation passed.")
+    log(f"Completed: {original_count} original files and {jpeg_count} Arcana-named JPEG95 files in {time.monotonic() - started:.1f}s.")
 
 
 if __name__ == "__main__":
