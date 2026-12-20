@@ -32,12 +32,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/geldard-jpg95"
           unzip -q "$RUNNER_TEMP/Geldard-jpg95.zip" -d "$RUNNER_TEMP/geldard-jpg95"
 
+      - name: Set up Python for image validation
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check Pillow
+
       - name: Validate archive contents
         run: |
           python - <<'PY'
           from pathlib import Path
           from PIL import Image
-          root = Path("$RUNNER_TEMP/geldard-jpg95")
+          import os\n          root = Path(os.environ["RUNNER_TEMP"]) / "geldard-jpg95"
           files = sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg"})
           if len(files) != 78:
               raise SystemExit(f"Expected 78 JPEG files, found {len(files)}")
