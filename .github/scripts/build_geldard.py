@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone
 from html.parser import HTMLParser
 import time
 import zipfile
@@ -83,24 +81,12 @@ def request_with_retry(url, *, params=None, timeout=(15, 90), attempts=5):
             response = session.get(url, params=params, timeout=timeout)
             if response.status_code == 429 or response.status_code in (500, 502, 503, 504):
                 retry_after = response.headers.get("Retry-After")
-                try:
-                    if retry_after:
-                        try:
-                            delay = float(retry_after)
-                        except ValueError:
-                            retry_at = parsedate_to_datetime(retry_after)
-                            if retry_at.tzinfo is None:
-                                retry_at = retry_at.replace(tzinfo=timezone.utc)
-                            delay = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
-                    else:
-                        delay = min(60, 5 * (2 ** attempt))
-                except (TypeError, ValueError, OverflowError):
-                    delay = min(60, 5 * (2 ** attempt))
                 response.close()
                 if attempt == attempts - 1:
-                    raise RuntimeError(f"HTTP {response.status_code} after {attempts} attempts; server requested Retry-After={delay:.0f}s: {url}")
-                log(f"  transient HTTP {response.status_code}; honoring Retry-After/backoff and retrying {attempt + 1}/{attempts} in {delay:.1f}s")
-                time.sleep(max(delay, 5.0))
+                    raise RuntimeError(f"HTTP {response.status_code} after {attempts} attempts (last Retry-After={retry_after!r}): {url}")
+                delay = 10.0
+                log(f"  transient HTTP {response.status_code}; retry {attempt + 1}/{attempts} in {delay:.0f}s (fixed error backoff)")
+                time.sleep(delay)
                 continue
             response.raise_for_status()
             return response
@@ -108,8 +94,8 @@ def request_with_retry(url, *, params=None, timeout=(15, 90), attempts=5):
             last_error = error
             if attempt == attempts - 1:
                 raise
-            delay = min(30, 2 ** attempt)
-            log(f"  network error ({type(error).__name__}); retry {attempt + 1}/{attempts} in {delay}s")
+            delay = 10.0
+            log(f"  network error ({type(error).__name__}); retry {attempt + 1}/{attempts} in {delay:.0f}s")
             time.sleep(delay)
     if last_error:
         raise last_error
@@ -241,7 +227,7 @@ def download_image(url, destination):
         for method_index, candidate in enumerate(candidates, 1):
             try:
                 log(f"    download method {method_index}/{len(candidates)}: {urlsplit(candidate).netloc}{urlsplit(candidate).path[-70:]}")
-                response = request_with_retry(candidate, timeout=(15, 90), attempts=2)
+                response = request_with_retry(candidate, timeout=(15, 90), attempts=5)
                 with temp_path.open("wb") as output:
                     for chunk in response.iter_content(chunk_size=256 * 1024):
                         if chunk:
@@ -347,8 +333,6 @@ def main():
         jpg_path = JPEGS / jpg_name
         log(f"    DONE {filename} -> {jpg_name} | {jpg_path.stat().st_size:,} bytes | {time.monotonic() - file_started:.1f}s")
         if index < len(files):
-            log("    polite sequential-download pause: 10 seconds")
-            time.sleep(10.0)
 
     if len(arcana_names) != EXPECTED_COUNT:
         raise RuntimeError(f"Arcana filename mapping produced {len(arcana_names)} unique cards, expected {EXPECTED_COUNT}")
