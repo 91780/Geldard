@@ -59,7 +59,8 @@ MAJOR_NAMES = {
 
 SUITS = {"cups": "cups", "wands": "wands", "swords": "swords", "pentacles": "pentacles"}
 RANKS = {
-    "ace": ("01_ace", "ace"),
+    # Commons labels the Pentacles and Swords aces as "One"; Arcana names both as ace.
+    "ace": ("01_ace", "ace"), "one": ("01_ace", "ace"),
     "two": ("02", "02"), "three": ("03", "03"), "four": ("04", "04"),
     "five": ("05", "05"), "six": ("06", "06"), "seven": ("07", "07"),
     "eight": ("08", "08"), "nine": ("09", "09"), "ten": ("10", "10"),
